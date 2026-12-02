@@ -45075,3 +45075,211 @@ task.spawn(function()
 		v5.RenderStepped:Wait()
 	end
 end)
+
+
+-- ============================================================
+-- [关不掉 修复补丁] 统一关闭保障层
+-- 原理：所有功能模块关闭时都会先把自己置为「停止」状态（enabled=false 等），
+--       但原版 stop() 里只要有一句报错（任务已死/对象已销毁），后面的
+--       断开连接、取消线程就全部被跳过 —— 表现就是「开关关了，效果还在」。
+--       本补丁接管每个开关的关闭流程，在 stop() 跑完后比对模块状态差异，
+--       对「刚刚被关闭」的模块强制取消残留线程、断开残留连接、还原角色状态。
+-- ============================================================
+do
+	local CANCEL_FIELDS = {
+		"thread", "Thread", "loop", "loopThread", "task", "taskThread",
+		"spawned", "co", "worker", "runThread", "updateThread", "tickThread",
+	}
+	local CONN_FIELDS = {
+		"conn", "connection", "connections", "Connection", "Connections",
+		"heartbeat", "heartbeatConnection", "renderConnection", "stepConnection",
+		"charAddedDisposer", "disposer", "listener", "signal", "animConnection",
+		"tracker", "hitboxConnection", "espConnection", "bindable",
+	}
+	local OFF_KEYS = { "enabled", "active", "running", "isOn", "on", "IsOn" }
+
+	local function isOff(m)
+		for _, k in ipairs(OFF_KEYS) do
+			if m[k] == false then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function killThread(th)
+		if type(th) ~= "thread" then
+			return false
+		end
+		if coroutine.status(th) == "dead" then
+			return false
+		end
+		return pcall(task.cancel, th)
+	end
+
+	local function killConn(c)
+		if typeof(c) == "RBXScriptConnection" then
+			if c.Connected then
+				return pcall(function()
+					c:Disconnect()
+				end)
+			end
+		elseif type(c) == "function" then
+			pcall(c)
+			return true
+		end
+		return false
+	end
+
+	-- 收集当前处于「停止状态」的模块
+	local function snapshot()
+		local set = {}
+		for _, m in pairs(tbl) do
+			if type(m) == "table" then
+				if isOff(m) then
+					set[m] = true
+				else
+					for _, sub in pairs(m) do
+						if type(sub) == "table" and isOff(sub) then
+							set[sub] = true
+						end
+					end
+				end
+			end
+		end
+		return set
+	end
+
+	local function sweepModule(m)
+		if type(m) ~= "table" then
+			return
+		end
+		for _, f in ipairs(CANCEL_FIELDS) do
+			local v = m[f]
+			if type(v) == "thread" then
+				killThread(v)
+				if coroutine.status(v) == "dead" or m[f] == v then
+					m[f] = nil
+				end
+			end
+		end
+		for _, f in ipairs(CONN_FIELDS) do
+			local v = m[f]
+			if typeof(v) == "RBXScriptConnection" or type(v) == "function" then
+				killConn(v)
+				m[f] = nil
+			elseif type(v) == "table" then
+				local emptied = true
+				for k, c in pairs(v) do
+					if typeof(c) == "RBXScriptConnection" or type(c) == "function" then
+						killConn(c)
+						v[k] = nil
+					else
+						emptied = false
+					end
+				end
+				if emptied then
+					m[f] = nil
+				end
+			end
+		end
+	end
+
+	-- 只清扫「本次关闭」的模块
+	local function sweepSince(before)
+		pcall(function()
+			local after = snapshot()
+			for m in pairs(after) do
+				if not before[m] then
+					sweepModule(m)
+				end
+			end
+		end)
+	end
+
+	local function anyOn(idxs)
+		for _, idx in ipairs(idxs) do
+			local t = toggles[idx]
+			if t and t.Value == true then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function restoreCharacter()
+		pcall(function()
+			local char = localPlayer and localPlayer.Character
+			if not char then
+				return
+			end
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if not hum then
+				return
+			end
+			if not anyOn({ "SpeedToggle", "CoordSpeedToggle", "WarpFlyToggle", "NoSlowToggle", "SpeedBypassToggle" }) then
+				hum.WalkSpeed = 16
+			end
+			if not anyOn({ "JumpModToggle", "NoSlowToggle" }) then
+				hum.JumpPower = 50
+			end
+			if not anyOn({ "InvertToggle", "AnimFreezeToggle" }) then
+				hum.AutoRotate = true
+			end
+			local cam = workspace.CurrentCamera
+			if cam and cam.CameraType == Enum.CameraType.Scriptable then
+				if not anyOn({ "TPFreecamToggle", "ThirdPersonToggle" }) and not toggles.TPFreecamToggle.AnyPicking then
+					cam.CameraType = Enum.CameraType.Custom
+				end
+			end
+		end)
+	end
+
+	local wrapped = 0
+
+	pcall(function()
+		for _, opt in pairs(toggles) do
+			if type(opt) == "table" and opt.Type == "Toggle" and type(opt.Callback) == "function" and not opt.__closeGuard then
+				local original = opt.Callback
+				opt.__closeGuard = true
+				opt.Callback = function(value)
+					if value == false then
+						local before = snapshot()
+						local ok, err = pcall(original, value)
+						if not ok then
+							pcall(function()
+								tbl.notify("[修复] 关闭流程出错：" .. tostring(err), 4)
+							end)
+						end
+						task.delay(0.1, function()
+							sweepSince(before)
+							restoreCharacter()
+						end)
+						return
+					end
+
+					local ok, err = pcall(original, value)
+					if not ok then
+						pcall(function()
+							tbl.notify("[修复] 启动流程出错：" .. tostring(err), 4)
+						end)
+					end
+				end
+				wrapped = wrapped + 1
+			end
+		end
+	end)
+
+	if lib and type(lib.OnUnload) == "function" then
+		lib:OnUnload(function()
+			local empty = {}
+			task.delay(0.05, function()
+				sweepSince(empty)
+			end)
+		end)
+	end
+
+	pcall(function()
+		print(string.format("[柳叶补丁] 关闭保障已接管 %d 个功能开关", wrapped))
+	end)
+end
